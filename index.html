@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>家庭监控 V4.0 (5G穿透版)</title>
+    <script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.2/dist/peerjs.min.js"></script>
+    <style>
+        body { background: #000; color: #fff; font-family: sans-serif; margin: 0; height: 100vh; display: flex; flex-direction: column; align-items: center; justify-content: center; overflow: hidden; }
+        .container { text-align: center; width: 90%; max-width: 600px; }
+        
+        /* 状态显示 */
+        #status-bar { 
+            background: #222; padding: 10px; border-radius: 8px; margin-bottom: 20px; 
+            border: 1px solid #444; color: #aaa; font-size: 14px; min-height: 20px;
+        }
+        .error { color: #ff5252 !important; }
+        .success { color: #4caf50 !important; }
+
+        /* 视频区域 */
+        video { width: 100%; background: #111; border-radius: 10px; border: 1px solid #333; max-height: 70vh; display: none; }
+
+        /* 按钮与输入 */
+        .btn { width: 100%; padding: 15px; margin: 10px 0; border: none; border-radius: 8px; font-size: 16px; font-weight: bold; color: white; cursor: pointer; }
+        .btn-cam { background: #2196F3; }
+        .btn-view { background: #ff9800; }
+        input { padding: 15px; width: 65%; border-radius: 8px; border: none; outline: none; margin-right: 5px; }
+
+        .id-text { font-size: 24px; color: #2196F3; font-weight: bold; letter-spacing: 1px; margin: 10px 0; user-select: all; }
+        .hidden { display: none !important; }
+    </style>
+</head>
+<body>
+
+    <div class="container">
+        <div id="status-bar">等待操作...</div>
+    </div>
+
+    <div id="menu" class="container">
+        <button class="btn btn-cam" onclick="startCameraMode()">💻 电脑端 (发送画面)</button>
+        <button class="btn btn-view" onclick="startViewMode()">📱 手机端 (接收画面)</button>
+    </div>
+
+    <div id="camera-ui" class="container hidden">
+        <p>您的设备 ID (在手机输入):</p>
+        <div class="id-text" id="my-id">获取中...</div>
+        <video id="localVideo" autoplay muted playsinline></video>
+    </div>
+
+    <div id="view-ui" class="container hidden">
+        <div style="display:flex; justify-content:center;">
+            <input type="text" id="target-id" placeholder="输入电脑ID">
+            <button class="btn btn-view" style="width:30%; margin:0" onclick="connectToCamera()">连接</button>
+        </div>
+        <video id="remoteVideo" autoplay playsinline controls></video>
+    </div>
+
+    <script>
+        // --- 核心配置：使用 Google 免费的 STUN 服务器进行穿透 ---
+        const peerConfig = {
+            config: {
+                iceServers: [
+                    { urls: 'stun:stun.l.google.com:19302' },
+                    { urls: 'stun:stun1.l.google.com:19302' },
+                    { urls: 'stun:stun2.l.google.com:19302' }
+                ]
+            },
+            debug: 2
+        };
+
+        const peer = new Peer(peerConfig);
+        let localStream = null;
+        let connTimeout = null;
+
+        const statusEl = document.getElementById('status-bar');
+
+        // 日志辅助
+        function log(msg, type = 'normal') {
+            statusEl.innerText = msg;
+            if(type === 'error') statusEl.className = 'error';
+            else if(type === 'success') statusEl.className = 'success';
+            else statusEl.className = '';
+            console.log(msg);
+        }
+
+        peer.on('open', (id) => {
+            document.getElementById('my-id').innerText = id;
+            log("系统就绪。请选择模式。");
+        });
+
+        peer.on('disconnected', () => {
+            log("与服务器断开，正在重连...", "error");
+            peer.reconnect();
+        });
+
+        peer.on('error', (err) => {
+            let msg = "未知错误";
+            if (err.type === 'peer-unavailable') msg = "找不到该ID，请检查电脑端是否在线";
+            if (err.type === 'network') msg = "网络连接丢失";
+            if (err.type === 'unavailable-id') msg = "ID冲突或无效";
+            log("错误: " + msg, "error");
+        });
+
+        // --- 电脑端逻辑 ---
+        async function startCameraMode() {
+            document.getElementById('menu').classList.add('hidden');
+            document.getElementById('camera-ui').classList.remove('hidden');
+            log("正在启动摄像头...");
+
+            try {
+                localStream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 }, audio: true });
+                document.getElementById('localVideo').srcObject = localStream;
+                document.getElementById('localVideo').style.display = 'block';
+                log("摄像头已启动，等待手机连接...", "success");
+
+                peer.on('call', (call) => {
+                    log("检测到手机连接请求，正在握手...", "success");
+                    call.answer(localStream);
+                    
+                    // 监控连接状态
+                    call.on('close', () => log("手机端已断开"));
+                    call.on('error', () => log("连接异常中断", "error"));
+                });
+            } catch (err) {
+                log("无法启动摄像头，请确保使用 HTTPS", "error");
+            }
+        }
+
+        // --- 手机端逻辑 ---
+        function startViewMode() {
+            document.getElementById('menu').classList.add('hidden');
+            document.getElementById('view-ui').classList.remove('hidden');
+            log("请输入电脑端 ID 进行连接");
+        }
+
+        function connectToCamera() {
+            const targetId = document.getElementById('target-id').value.trim();
+            if (!targetId) return alert("请输入ID");
+
+            log("正在穿透防火墙 (可能需要10-20秒)...");
+
+            // 发送假流以骗过 iOS 策略
+            const canvas = document.createElement("canvas");
+            canvas.width = 1; canvas.height = 1;
+            const fakeStream = canvas.captureStream(10);
+
+            const call = peer.call(targetId, fakeStream);
+            
+            // 设置一个连接超时警告
+            connTimeout = setTimeout(() => {
+                log("连接响应过慢，可能是 5G 阻断。请多试几次。", "error");
+            }, 15000);
+
+            call.on('stream', (remoteStream) => {
+                clearTimeout(connTimeout);
+                log("穿透成功！画面传输中...", "success");
+                
+                const v = document.getElementById('remoteVideo');
+                v.style.display = 'block';
+                v.srcObject = remoteStream;
+                
+                // 强制播放
+                const playPromise = v.play();
+                if (playPromise !== undefined) {
+                    playPromise.catch(() => {
+                        log("⚠️ 点击屏幕开始播放视频", "error");
+                    });
+                }
+            });
+
+            call.on('error', (err) => {
+                clearTimeout(connTimeout);
+                log("连接失败: " + err, "error");
+            });
+            
+            call.on('close', () => {
+                log("连接已断开");
+                document.getElementById('remoteVideo').style.display = 'none';
+            });
+        }
+        
+        // iOS 点击播放修复
+        document.addEventListener('touchstart', () => {
+             const v = document.getElementById('remoteVideo');
+             if(v.srcObject && v.paused) v.play();
+        });
+    </script>
+</body>
+</html>
